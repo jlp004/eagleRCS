@@ -1,0 +1,187 @@
+# Reliability layer, built on top of Transport
+# Adds ACKs, retries, and duplicate filtering for UDP chat messages
+
+# Usage
+#   channel = ReliableChannel(my_peer_id, transport, on_message, on_gave_up)
+#   channel.start()
+#   channel.send_message(peer_id, Message(...))
+#   channel.send_group([peer_ids], Message(...))
+#   channel.close()
+
+# Threads
+#   on_message runs on Transport listener thread, UI should queue msg not draw directly
+#   on_gave_up runs on timer thread, same rule
+
+# Reserved
+#   msg_type "ack" is used here, never reaches on_message
+#   sender_id in a frame must equal peer id Transport has for that address
+
+from collections import deque
+import threading
+import time
+
+from message import Message, decode_message
+from retransmission import RetransmissionManager
+
+TIMER_INTERVAL = 0.5 # seconds between checks for unACKed messages
+ACK_TYPE = "ack" # msg_type value for ACK frames
+
+# how many delivered (peer_id, msg_id) pairs to remember for duplicate filtering
+MAX_DELIVERED = 5000
+
+class ReliableChannel:
+    # on_message(peer_id, message) -> called once per new non-ACK message
+    # on_gave_up(msg_id, peer_id) -> optional, called when retries run out
+    def __init__(self, my_peer_id, transport, on_message, on_gave_up=None):
+        self.my_peer_id = my_peer_id # own peer id, goes in ACKs we send
+        self.transport = transport # Transport object that does real UDP sending
+
+        # callbacks given by caller
+        self.on_message = on_message
+        self.on_gave_up = on_gave_up
+
+        # stores pending messages, so sent but not yet ACKed
+        self.retry_tracker = RetransmissionManager()
+
+        # listener thread and timer thread both touch tracker, lock stops crashes
+        self.tracker_lock = threading.Lock()
+
+        # (peer_id, msg_id) already given to UI, blocks duplicates
+        self.delivered = set()
+
+        # same pairs in arrival order, used to drop oldest when set is full
+        self.delivered_order = deque()
+
+        self.running = False # timer loop runs while True
+
+        # when bytes arrive, transport should call _on_frame_received
+        self.transport.on_receive = self._on_frame_received
+
+    # start background retry timer thread
+    # after this, each process should have Transport listener and timer running
+    def start(self):
+        self.running = True
+
+        timer_thread = threading.Thread(target=self._timer_loop, daemon=True)
+        timer_thread.start()
+
+    # stop timer loop
+    def close(self):
+        self.running = False
+
+    # send one message to one peer and track it until ACKed
+    def send_message(self, peer_id, message: Message):
+        frame = message.encode()
+
+        self._track(message, peer_id, frame)
+
+        # send outside lock so slow network call does not block it
+        self.transport.send(peer_id, frame)
+
+    # send one message to many peers, each tracked separately
+    def send_group(self, peer_ids, message: Message):
+        # encode once, all recipients share same msg_id and frame
+        frame = message.encode()
+
+        for peer_id in peer_ids:
+            self._track(message, peer_id, frame)
+
+        for peer_id in peer_ids:
+            self.transport.send(peer_id, frame)
+
+    # write note "sent this to this peer, no ACK yet"
+    def _track(self, message: Message, peer_id, frame: bytes):
+        # one note per recipient so one peer ACK does not cancel another peer retry
+        pending_key = f"{message.msg_id}:{peer_id}"
+
+        with self.tracker_lock:
+            # note stores where to resend and what to resend
+            self.retry_tracker.track_message(pending_key, (peer_id, frame))
+
+    # runs on Transport listener thread for every incoming frame
+    def _on_frame_received(self, peer_id, frame: bytes):
+        message = decode_message(frame)
+
+        # None means corrupt, drop it, sender will retry
+        if message is None:
+            return
+
+        # frame claims different sender than address it came from, drop
+        if message.sender_id != peer_id:
+            return
+
+        if message.msg_type == ACK_TYPE:
+            self._handle_ack(peer_id, message)
+        else:
+            self._handle_message(peer_id, message)
+
+    # ACK arrived -> cross out the note so retries stop
+    def _handle_ack(self, peer_id, ack_message: Message):
+        if ack_message.ref_id is None:
+            return
+
+        pending_key = f"{ack_message.ref_id}:{peer_id}"
+
+        with self.tracker_lock:
+            self.retry_tracker.acknowledge_message(pending_key)
+
+    # real message arrived -> ACK it, then deliver once
+    def _handle_message(self, peer_id, message: Message):
+        # always ACK even duplicates, our earlier ACK may have been lost
+        ack_message = Message(msg_type=ACK_TYPE, sender_id=self.my_peer_id, ref_id=message.msg_id)
+        self.transport.send(peer_id, ack_message.encode())
+
+        delivery_key = (peer_id, message.msg_id)
+
+        # already delivered once, skip UI callback
+        if delivery_key in self.delivered:
+            return
+
+        self.delivered.add(delivery_key)
+        self.delivered_order.append(delivery_key)
+
+        # set full -> forget oldest pair
+        if len(self.delivered_order) > MAX_DELIVERED:
+            oldest_key = self.delivered_order.popleft()
+            self.delivered.discard(oldest_key)
+
+        # includes normal messages and read receipts
+        if self.on_message is not None:
+            try:
+                self.on_message(peer_id, message)
+            except Exception as error:
+                print("on_message error:", error)
+
+    # every TIMER_INTERVAL -> resend overdue messages or give up on them
+    def _timer_loop(self):
+        while self.running:
+            time.sleep(TIMER_INTERVAL)
+
+            frames_to_resend = []
+            gave_up_keys = []
+
+            with self.tracker_lock:
+                for pending_key in self.retry_tracker.check_timeouts():
+                    # returns (peer_id, frame) or None when retries ran out
+                    peer_and_frame = self.retry_tracker.retransmit_message(pending_key)
+
+                    if peer_and_frame is None:
+                        gave_up_keys.append(pending_key)
+                    else:
+                        frames_to_resend.append(peer_and_frame)
+
+            # outside lock so network sends and callbacks never hold it
+            for peer_id, frame in frames_to_resend:
+                self.transport.send(peer_id, frame)
+
+            for pending_key in gave_up_keys:
+                if self.on_gave_up is None:
+                    continue
+
+                # key is msg_id:peer_id, uuid has no ":" so split on first one
+                msg_id, peer_id = pending_key.split(":", 1)
+
+                try:
+                    self.on_gave_up(msg_id, peer_id)
+                except Exception as error:
+                    print("on_gave_up error:", error)
