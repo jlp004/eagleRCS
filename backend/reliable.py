@@ -2,10 +2,11 @@
 # Adds ACKs, retries, and duplicate filtering for UDP chat messages
 
 # Usage
-#   channel = ReliableChannel(my_peer_id, transport, on_message, on_gave_up)
+#   channel = ReliableChannel(my_peer_id, transport, on_message, on_gave_up, on_read, on_delivered)
 #   channel.start()
 #   channel.send_message(peer_id, Message(...))
 #   channel.send_group([peer_ids], Message(...))
+#   channel.send_read_receipt(peer_id, msg_id) 
 #   channel.close()
 
 # Threads
@@ -25,6 +26,7 @@ from retransmission import RetransmissionManager
 
 TIMER_INTERVAL = 0.5 # seconds between checks for unACKed messages
 ACK_TYPE = "ack" # msg_type value for ACK frames
+READ_TYPE = "read" # msg_type value for read receipts
 
 # how many delivered (peer_id, msg_id) pairs to remember for duplicate filtering
 MAX_DELIVERED = 5000
@@ -32,13 +34,17 @@ MAX_DELIVERED = 5000
 class ReliableChannel:
     # on_message(peer_id, message) -> called once per new non-ACK message
     # on_gave_up(msg_id, peer_id) -> optional, called when retries run out
-    def __init__(self, my_peer_id, transport, on_message, on_gave_up=None):
+    # on_read(peer_id, msg_id) -> optional, called once when peer opened our message
+    # on_delivered(msg_id, peer_id) -> optional, called once when peer ACKed our message
+    def __init__(self, my_peer_id, transport, on_message, on_gave_up=None, on_read=None, on_delivered=None):
         self.my_peer_id = my_peer_id # own peer id, goes in ACKs we send
         self.transport = transport # Transport object that does real UDP sending
 
         # callbacks given by caller
         self.on_message = on_message
         self.on_gave_up = on_gave_up
+        self.on_read = on_read
+        self.on_delivered = on_delivered
 
         # stores pending messages, so sent but not yet ACKed
         self.retry_tracker = RetransmissionManager()
@@ -89,6 +95,11 @@ class ReliableChannel:
         for peer_id in peer_ids:
             self.transport.send(peer_id, frame)
 
+    # tell peer we opened their message, peer_id is original sender, msg_id is their msg
+    def send_read_receipt(self, peer_id, msg_id):
+        receipt = Message(msg_type=READ_TYPE, sender_id=self.my_peer_id, ref_id=msg_id)
+        self.send_message(peer_id, receipt)
+
     # write note "sent this to this peer, no ACK yet"
     def _track(self, message: Message, peer_id, frame: bytes):
         # one note per recipient so one peer ACK does not cancel another peer retry
@@ -123,7 +134,15 @@ class ReliableChannel:
         pending_key = f"{ack_message.ref_id}:{peer_id}"
 
         with self.tracker_lock:
-            self.retry_tracker.acknowledge_message(pending_key)
+            # True only first time, duplicate ACKs return False
+            was_pending = self.retry_tracker.acknowledge_message(pending_key)
+
+        # outside lock, same rule as other callbacks
+        if was_pending and self.on_delivered is not None:
+            try:
+                self.on_delivered(ack_message.ref_id, peer_id)
+            except Exception as error:
+                print("on_delivered error:", error)
 
     # real message arrived -> ACK it, then deliver once
     def _handle_message(self, peer_id, message: Message):
@@ -145,7 +164,16 @@ class ReliableChannel:
             oldest_key = self.delivered_order.popleft()
             self.delivered.discard(oldest_key)
 
-        # includes normal messages and read receipts
+        # read receipt
+        if message.msg_type == READ_TYPE:
+            if self.on_read is not None and message.ref_id is not None:
+                try:
+                    self.on_read(peer_id, message.ref_id)
+                except Exception as error:
+                    print("on_read error:", error)
+            return
+
+        # normal chat messages
         if self.on_message is not None:
             try:
                 self.on_message(peer_id, message)
