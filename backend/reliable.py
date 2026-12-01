@@ -3,6 +3,7 @@
 
 # Usage
 #   channel = ReliableChannel(my_peer_id, transport, on_message, on_gave_up, on_read, on_delivered)
+#   channel = ReliableChannel(..., session_log=SessionLogger(my_peer_id))  # optional, writes a .log file
 #   channel.start()
 #   channel.send_message(peer_id, Message(...))
 #   channel.send_group([peer_ids], Message(...))
@@ -36,7 +37,9 @@ class ReliableChannel:
     # on_gave_up(msg_id, peer_id) -> optional, called when retries run out
     # on_read(peer_id, msg_id) -> optional, called once when peer opened our message
     # on_delivered(msg_id, peer_id) -> optional, called once when peer ACKed our message
-    def __init__(self, my_peer_id, transport, on_message, on_gave_up=None, on_read=None, on_delivered=None):
+    # session_log -> optional SessionLogger, None means no log file
+    def __init__(self, my_peer_id, transport, on_message, on_gave_up=None, on_read=None, on_delivered=None,
+                 session_log=None):
         self.my_peer_id = my_peer_id # own peer id, goes in ACKs we send
         self.transport = transport # Transport object that does real UDP sending
 
@@ -45,6 +48,8 @@ class ReliableChannel:
         self.on_gave_up = on_gave_up
         self.on_read = on_read
         self.on_delivered = on_delivered
+
+        self.session_log = session_log
 
         # stores pending messages, so sent but not yet ACKed
         self.retry_tracker = RetransmissionManager()
@@ -75,6 +80,12 @@ class ReliableChannel:
     def close(self):
         self.running = False
 
+    # one log row for a message, does nothing when no logger was given
+    def _log(self, event, peer_id, message: Message, retry=""):
+        if self.session_log is not None:
+            self.session_log.log(event, peer_id, message.msg_id, message.msg_type,
+                                 message.group_id, retry, message.body)
+
     # send one message to one peer and track it until ACKed
     def send_message(self, peer_id, message: Message):
         frame = message.encode()
@@ -83,6 +94,7 @@ class ReliableChannel:
 
         # send outside lock so slow network call does not block it
         self.transport.send(peer_id, frame)
+        self._log("SENT", peer_id, message)
 
     # send one message to many peers, each tracked separately
     def send_group(self, peer_ids, message: Message):
@@ -94,6 +106,7 @@ class ReliableChannel:
 
         for peer_id in peer_ids:
             self.transport.send(peer_id, frame)
+            self._log("SENT", peer_id, message)
 
     # tell peer we opened their message, peer_id is original sender, msg_id is their msg
     def send_read_receipt(self, peer_id, msg_id):
@@ -137,6 +150,10 @@ class ReliableChannel:
             # True only first time, duplicate ACKs return False
             was_pending = self.retry_tracker.acknowledge_message(pending_key)
 
+        # ACK only carries the msg_id, so the other columns stay blank on DELIVERED rows
+        if was_pending and self.session_log is not None:
+            self.session_log.log("DELIVERED", peer_id, ack_message.ref_id)
+
         # outside lock, same rule as other callbacks
         if was_pending and self.on_delivered is not None:
             try:
@@ -163,6 +180,9 @@ class ReliableChannel:
         if len(self.delivered_order) > MAX_DELIVERED:
             oldest_key = self.delivered_order.popleft()
             self.delivered.discard(oldest_key)
+
+        # logged once per new message, duplicates were skipped above
+        self._log("RECV", peer_id, message)
 
         # read receipt
         if message.msg_type == READ_TYPE:
@@ -196,18 +216,25 @@ class ReliableChannel:
                     if peer_and_frame is None:
                         gave_up_keys.append(pending_key)
                     else:
-                        frames_to_resend.append(peer_and_frame)
+                        # attempt number, already counted by retransmit_message
+                        retry = self.retry_tracker.pending_messages[pending_key]["retries"]
+                        frames_to_resend.append((peer_and_frame, retry))
 
             # outside lock so network sends and callbacks never hold it
-            for peer_id, frame in frames_to_resend:
+            for (peer_id, frame), retry in frames_to_resend:
                 self.transport.send(peer_id, frame)
+                # our own frame, decodes fine, gives type/group/text for the log row
+                self._log("RETRY", peer_id, decode_message(frame), retry)
 
             for pending_key in gave_up_keys:
-                if self.on_gave_up is None:
-                    continue
-
                 # key is msg_id:peer_id, uuid has no ":" so split on first one
                 msg_id, peer_id = pending_key.split(":", 1)
+
+                if self.session_log is not None:
+                    self.session_log.log("GAVE_UP", peer_id, msg_id)
+
+                if self.on_gave_up is None:
+                    continue
 
                 try:
                     self.on_gave_up(msg_id, peer_id)
