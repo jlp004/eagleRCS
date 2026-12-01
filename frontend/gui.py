@@ -8,16 +8,9 @@
 #   python frontend/gui.py bob 5001 alice:127.0.0.1:5000 carol:127.0.0.1:5002
 #   python frontend/gui.py carol 5002 alice:127.0.0.1:5000 bob:127.0.0.1:5001
 
-# Extra msg_type values this UI uses (backend passes any non-"ack" type to on_message)
+# Extra msg_type values this UI uses (backend passes any non-"ack", non-"read" type to on_message)
 #   "ping"  -> heartbeat every few seconds, used for online/offline
-#   "read"  -> read receipt, ref_id = msg_id that was read
-#   "group" -> group created, body = JSON {"name": ..., "members": [...]}
 
-# Threads
-#   backend callbacks run on background threads, they only put items in self.inbox
-#   _poll runs on the Tk thread every 200 ms, reads inbox and redraws
-
-import json
 import os
 import queue
 import sys
@@ -43,9 +36,9 @@ class ChatApp:
     def __init__(self, root, my_id, my_port, peers):
         self.root = root
         self.my_id = my_id
-        self.inbox = queue.Queue() # (peer_id, Message) from backend threads
+        self.inbox = queue.Queue() 
 
-        # real backend, same setup as main.py
+        
         self.transport = Transport(my_id)
         for peer_id, ip, port in peers:
             self.transport.add_peer(peer_id, ip, port)
@@ -53,14 +46,16 @@ class ChatApp:
 
         self.channel = ReliableChannel(
             my_id, self.transport,
-            on_message=lambda peer_id, msg: self.inbox.put((peer_id, msg)),
+            on_message=lambda peer_id, msg: self.inbox.put(("message", peer_id, msg)),
+            on_gave_up=lambda msg_id, peer_id: self.inbox.put(("failed", msg_id, peer_id)),
+            on_read=lambda peer_id, msg_id: self.inbox.put(("read", msg_id, peer_id)),
+            on_delivered=lambda msg_id, peer_id: self.inbox.put(("delivered", msg_id, peer_id)),
         )
         self.channel.start()
 
         self.peer_ids = [p[0] for p in peers]
         self.last_seen = {} # peer_id -> time we last heard anything from them
-        self.reads = {} # msg_id of my message -> set of peers who read it
-        self.read_sent = set() # msg_ids we already sent a read receipt for
+        self.sent_index = {} # msg_id of my message -> its entry, so callbacks find it fast
 
         # chat_key -> {"name", "members", "is_group", "messages", "unread"}
         # chat_key is "dm:<peer_id>" or "group:<group_id>"
@@ -76,6 +71,13 @@ class ChatApp:
         self._build_ui(my_port)
         self._send_pings()
         self._poll()
+
+# groupchats
+    def create_group(self, name, members):
+        return uuid.uuid4().hex
+    
+    def on_group_added(self, group_id, name, members):
+        self.inbox.put(("group_added", group_id, name, members))
 
     # ---------- layout ----------
 
@@ -170,15 +172,10 @@ class ChatApp:
             if not name or not members:
                 return # need a name and at least one member
 
-            group_id = uuid.uuid4().hex
+            group_id = self.create_group(name, members) # backend hook
             key = "group:" + group_id
             self._add_chat(key, name, members, is_group=True)
             self.current = key
-
-            # tell every member the group exists, includes us so they see full member list
-            info = json.dumps({"name": name, "members": [self.my_id] + members})
-            self.channel.send_group(members, Message(msg_type="group", sender_id=self.my_id,
-                                                     group_id=group_id, body=info))
             dialog.destroy()
 
         ttk.Button(frame, text="Create", command=create).pack(pady=(10, 0))
@@ -194,14 +191,19 @@ class ChatApp:
         group_id = self.current[len("group:"):] if chat["is_group"] else None
         message = Message(sender_id=self.my_id, body=text, group_id=group_id)
 
+        # per-peer status, filled in by on_delivered / on_read / on_gave_up
+        entry = {"id": message.msg_id, "from": self.my_id, "body": text,
+                 "time": message.timestamp, "mine": True, "to": list(chat["members"]),
+                 "delivered": set(), "read": set(), "failed": set()}
+
+        # record before sending, ACK could arrive before send returns
+        chat["messages"].append(entry)
+        self.sent_index[message.msg_id] = entry
+
         if chat["is_group"]:
             self.channel.send_group(chat["members"], message)
         else:
             self.channel.send_message(chat["members"][0], message)
-
-        chat["messages"].append({"id": message.msg_id, "from": self.my_id, "body": text,
-                                 "time": message.timestamp, "mine": True,
-                                 "to": list(chat["members"])})
         self.entry.delete(0, "end")
 
     def _send_pings(self):
@@ -211,6 +213,7 @@ class ChatApp:
             self.transport.send(peer_id, ping)
         self.root.after(PING_MS, self._send_pings)
 
+    # open chat counts as read, send a receipt once per incoming message
     def _send_read_receipts(self):
         if self.current is None:
             return
@@ -218,53 +221,61 @@ class ChatApp:
         chat["unread"] = 0
 
         for msg in chat["messages"]:
-            if msg["mine"] or msg["id"] in self.read_sent:
+            if msg["mine"] or not msg["unread"]:
                 continue
-            self.read_sent.add(msg["id"])
-            receipt = Message(msg_type="read", sender_id=self.my_id, ref_id=msg["id"],
-                              group_id=msg.get("group_id"))
-            self.channel.send_message(msg["from"], receipt) # reliable, goes back to original sender
+            msg["unread"] = False
+            # goes back to original sender, also in groups
+            self.channel.send_read_receipt(msg["from"], msg["id"])
 
     # ---------- receiving ----------
 
-    def _handle(self, peer_id, message):
+    def _handle(self, event, *args):
+        if event == "message":
+            self._handle_message(*args)
+        elif event == "group_added":
+            self._handle_group_added(*args)
+        elif event in ("delivered", "read", "failed"):
+            self._update_status(event, *args)
+
+    def _handle_message(self, peer_id, message):
         self.last_seen[peer_id] = time.time() # any frame means they are online
 
-        if message.msg_type == "ping":
-            return
-
-        if message.msg_type == "read":
-            self.reads.setdefault(message.ref_id, set()).add(peer_id)
-            return
-
-        if message.msg_type == "group":
-            try:
-                info = json.loads(message.body)
-            except json.JSONDecodeError:
-                return
-            # only keep members we have an address for, and never ourselves
-            members = [p for p in info.get("members", [])
-                       if p != self.my_id and p in self.transport.peer_to_addr]
-            self._add_chat("group:" + message.group_id, info.get("name", "Group"),
-                           members, is_group=True)
-            return
-
         if message.msg_type != "msg":
-            return # unknown type from a newer version, ignore
+            return # ping, or unknown type from a newer version
 
         if message.group_id:
             key = "group:" + message.group_id
-            if key not in self.chats: # message beat the "group" frame, make a placeholder
+            if key not in self.chats: # group not known yet, placeholder until on_group_added
                 self._add_chat(key, "Group", [peer_id], is_group=True)
         else:
             key = "dm:" + peer_id
+            if key not in self.chats:
+                return # not a peer we were started with
 
         chat = self.chats[key]
         chat["messages"].append({"id": message.msg_id, "from": peer_id, "body": message.body,
-                                 "time": message.timestamp, "mine": False,
-                                 "group_id": message.group_id})
+                                 "time": message.timestamp, "mine": False, "unread": True})
         if key != self.current:
             chat["unread"] += 1
+
+    def _handle_group_added(self, group_id, name, members):
+        # only keep members we have an address for, and never ourselves
+        members = [p for p in members if p != self.my_id and p in self.peer_ids]
+        self._add_chat("group:" + group_id, name, members, is_group=True)
+
+    # ignores msg_ids we did not track (read receipts, pings)
+    def _update_status(self, event, msg_id, peer_id):
+        entry = self.sent_index.get(msg_id)
+        if entry is None:
+            return
+
+        if event == "read":
+            entry["read"].add(peer_id)
+            entry["delivered"].add(peer_id) # read implies delivered, even if ACK was late
+        elif event == "delivered":
+            entry["delivered"].add(peer_id)
+        elif event == "failed" and peer_id not in entry["delivered"]:
+            entry["failed"].add(peer_id) # only fail if nothing ever came back
 
     # ---------- status helpers ----------
 
@@ -272,20 +283,11 @@ class ChatApp:
         return time.time() - self.last_seen.get(peer_id, 0) < OFFLINE_AFTER
 
     def _delivery_text(self, msg):
-        # backend has no ACK callback, so read its retry tracker:
-        # not pending and not failed -> that peer ACKed it
         total = len(msg["to"])
-        delivered = failed = 0
-        with self.channel.tracker_lock:
-            tracker = self.channel.retry_tracker
-            for peer_id in msg["to"]:
-                key = f"{msg['id']}:{peer_id}"
-                if key in tracker.failed_messages:
-                    failed += 1
-                elif key not in tracker.pending_messages:
-                    delivered += 1
+        read = len(msg["read"])
+        delivered = len(msg["delivered"])
+        failed = len(msg["failed"] - msg["delivered"])
 
-        read = len(self.reads.get(msg["id"], set()))
         if total == 1: # direct message
             if read: return "✓✓ Read"
             if delivered: return "✓✓ Delivered"
@@ -338,8 +340,7 @@ class ChatApp:
             self.chat_list.insert("end", label)
             self.chat_list.itemconfig(i, fg=color)
         if self.current in self.chat_order:
-            index = self.chat_order.index(self.current)
-            self.chat_list.selection_set(index)
+            self.chat_list.selection_set(self.chat_order.index(self.current))
 
     def _refresh_messages(self):
         if self.current is None:
