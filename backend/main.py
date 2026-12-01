@@ -26,6 +26,7 @@ import threading
 import time
 from message import Message
 from reliable import ReliableChannel
+from session_logger import SessionLogger
 from transport import Transport
 
 # shared between listener thread (callbacks), timer thread (on_gave_up) and main thread (input loop)
@@ -186,6 +187,9 @@ def open_chat(channel, peer_id):
 def main():
     my_peer_id, my_port, peers = parse_args() # read local identity and peer list
 
+    # one .log file for this session, named after this user
+    session_log = SessionLogger(my_peer_id)
+
     # create UDP socket wrapper
     transport = Transport(my_peer_id)
     for peer_id, ip, port in peers:
@@ -194,11 +198,13 @@ def main():
     transport.start(my_port) # bind port and start background listener thread
 
     # wrap transport with ACKs/retries
-    channel = ReliableChannel(my_peer_id, transport, on_message, on_gave_up, on_read, on_delivered)
+    channel = ReliableChannel(my_peer_id, transport, on_message, on_gave_up, on_read, on_delivered,
+                              session_log=session_log)
 
     channel.start() # start background retransmission timer thread
 
     print(f"Logged in as {my_peer_id} on port {my_port}")
+    print(f"Logging to {session_log.path}")
     print_help()
 
     try:
@@ -287,6 +293,7 @@ def main():
     finally: # shut down cleanly, including using Ctrl+C to force
         channel.close()
         transport.close()
+        session_log.close()
 
 if __name__ == "__main__":
     main()

@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from main import parse_args
 from message import Message
 from reliable import ReliableChannel
+from session_logger import SessionLogger
 from transport import Transport
 
 POLL_MS = 200 # how often the UI checks for new events
@@ -38,6 +39,9 @@ class ChatApp:
         self.my_id = my_id
         self.inbox = queue.Queue() 
 
+        # one .log file for this session, named after this user
+        self.session_log = SessionLogger(my_id)
+
         
         self.transport = Transport(my_id)
         for peer_id, ip, port in peers:
@@ -50,6 +54,7 @@ class ChatApp:
             on_gave_up=lambda msg_id, peer_id: self.inbox.put(("failed", msg_id, peer_id)),
             on_read=lambda peer_id, msg_id: self.inbox.put(("read", msg_id, peer_id)),
             on_delivered=lambda msg_id, peer_id: self.inbox.put(("delivered", msg_id, peer_id)),
+            session_log=self.session_log,
         )
         self.channel.start()
 
@@ -376,6 +381,7 @@ class ChatApp:
     def close(self):
         self.channel.close()
         self.transport.close()
+        self.session_log.close()
         self.root.destroy()
 
 
