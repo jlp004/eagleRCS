@@ -19,9 +19,6 @@
 #   every message sent or received is kept per peer, in memory only (gone on /quit)
 #   /open {name} shows the whole conversation, your messages show sent / delivered / read / failed
 
-# Session log
-#   every run writes backend/logs/<my_peer_id>_<start time>.log, see session_logger.py
-
 # **Note, 127.0.0.1 is localhost, real demo should use each computer's actual LAN IP
 
 import sys
