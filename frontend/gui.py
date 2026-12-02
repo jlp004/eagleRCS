@@ -55,6 +55,7 @@ class ChatApp:
             on_read=lambda peer_id, msg_id: self.inbox.put(("read", msg_id, peer_id)),
             on_delivered=lambda msg_id, peer_id: self.inbox.put(("delivered", msg_id, peer_id)),
             session_log=self.session_log,
+            on_group_added=self.on_group_added,
         )
         self.channel.start()
 
@@ -78,8 +79,9 @@ class ChatApp:
         self._poll()
 
 # groupchats
+    # tells every member about the new group, returns the group_id
     def create_group(self, name, members):
-        return uuid.uuid4().hex
+        return self.channel.create_group(name, members)
     
     def on_group_added(self, group_id, name, members):
         self.inbox.put(("group_added", group_id, name, members))

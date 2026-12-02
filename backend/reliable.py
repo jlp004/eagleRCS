@@ -1,27 +1,32 @@
 # Reliability layer, built on top of Transport
-# Adds ACKs, retries, and duplicate filtering for UDP chat messages
+# Adds ACKs, retries, duplicate filtering, read receipts and group announcements for UDP chat messages
 
 # Usage
-#   channel = ReliableChannel(my_peer_id, transport, on_message, on_gave_up, on_read, on_delivered)
-#   channel = ReliableChannel(..., session_log=SessionLogger(my_peer_id))  # optional, writes a .log file
+#   channel = ReliableChannel(my_peer_id, transport, on_message, on_gave_up, on_read, on_delivered,
+#                             session_log=SessionLogger(my_peer_id), on_group_added=on_group_added)
 #   channel.start()
 #   channel.send_message(peer_id, Message(...))
 #   channel.send_group([peer_ids], Message(...))
-#   channel.send_read_receipt(peer_id, msg_id) 
+#   channel.send_read_receipt(peer_id, msg_id)
+#   group_id = channel.create_group(group_name, invited_members)
 #   channel.close()
 
-# Threads
-#   on_message runs on Transport listener thread, UI should queue msg not draw directly
-#   on_gave_up runs on timer thread, same rule
+# Callbacks, all optional except on_message
+#   on_message(peer_id, message) -> called once per new chat message
+#   on_gave_up(msg_id, peer_id) -> retries ran out
+#   on_read(peer_id, msg_id) -> peer opened our message
+#   on_delivered(msg_id, peer_id) -> peer ACKed our message
+#   on_group_added(group_id, group_name, members) -> someone added us to a group
+# Callbacks run on background threads, UI should queue the data and draw on its own thread
 
-# Reserved
-#   msg_type "ack" is used here, never reaches on_message
-#   sender_id in a frame must equal peer id Transport has for that address
+# msg_types "ack", "read" and "group" are handled here, they never reach on_message
+# sender_id in a frame must equal the peer id Transport has for that address
 
 from collections import deque
 import threading
 import time
 
+from groups import GROUP_TYPE, make_group_message, parse_group_message
 from message import Message, decode_message
 from retransmission import RetransmissionManager
 
@@ -33,13 +38,8 @@ READ_TYPE = "read" # msg_type value for read receipts
 MAX_DELIVERED = 5000
 
 class ReliableChannel:
-    # on_message(peer_id, message) -> called once per new non-ACK message
-    # on_gave_up(msg_id, peer_id) -> optional, called when retries run out
-    # on_read(peer_id, msg_id) -> optional, called once when peer opened our message
-    # on_delivered(msg_id, peer_id) -> optional, called once when peer ACKed our message
-    # session_log -> optional SessionLogger, None means no log file
     def __init__(self, my_peer_id, transport, on_message, on_gave_up=None, on_read=None, on_delivered=None,
-                 session_log=None):
+                 session_log=None, on_group_added=None):
         self.my_peer_id = my_peer_id # own peer id, goes in ACKs we send
         self.transport = transport # Transport object that does real UDP sending
 
@@ -48,6 +48,7 @@ class ReliableChannel:
         self.on_gave_up = on_gave_up
         self.on_read = on_read
         self.on_delivered = on_delivered
+        self.on_group_added = on_group_added
 
         self.session_log = session_log
 
@@ -69,7 +70,6 @@ class ReliableChannel:
         self.transport.on_receive = self._on_frame_received
 
     # start background retry timer thread
-    # after this, each process should have Transport listener and timer running
     def start(self):
         self.running = True
 
@@ -112,6 +112,19 @@ class ReliableChannel:
     def send_read_receipt(self, peer_id, msg_id):
         receipt = Message(msg_type=READ_TYPE, sender_id=self.my_peer_id, ref_id=msg_id)
         self.send_message(peer_id, receipt)
+
+    # announce a new group to the other members, returns group_id
+    def create_group(self, group_name, invited_members):
+        group_id, message = make_group_message(self.my_peer_id, group_name, invited_members)
+
+        # we already know the group, so skip ourselves and repeats
+        recipients = []
+        for member_id in invited_members:
+            if member_id != self.my_peer_id and member_id not in recipients:
+                recipients.append(member_id)
+
+        self.send_group(recipients, message)
+        return group_id
 
     # write note "sent this to this peer, no ACK yet"
     def _track(self, message: Message, peer_id, frame: bytes):
@@ -191,6 +204,23 @@ class ReliableChannel:
                     self.on_read(peer_id, message.ref_id)
                 except Exception as error:
                     print("on_read error:", error)
+            return
+
+        # group announcement, ignored unless sender and we are both members
+        if message.msg_type == GROUP_TYPE:
+            group_info = parse_group_message(message)
+            if group_info is None:
+                return
+
+            group_id, group_name, members = group_info
+            if peer_id not in members or self.my_peer_id not in members:
+                return
+
+            if self.on_group_added is not None:
+                try:
+                    self.on_group_added(group_id, group_name, members)
+                except Exception as error:
+                    print("on_group_added error:", error)
             return
 
         # normal chat messages
