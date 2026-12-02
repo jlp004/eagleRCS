@@ -206,9 +206,9 @@ class ChatApp:
         group_id = self.current[len("group:"):] if chat["is_group"] else None
         message = Message(sender_id=self.my_id, body=text, group_id=group_id)
 
-        # frame must fit in one UDP packet, warn instead of failing silently
+        # over the size limit, warn instead of failing silently
         if self.channel.is_too_large(message):
-            messagebox.showwarning("Message too long", "Shorten the message (about 1000 characters max).")
+            messagebox.showwarning("Message too long", "Shorten the message (about 60000 characters max).")
             return
 
         # per-peer status, filled in by on_delivered / on_read / on_gave_up

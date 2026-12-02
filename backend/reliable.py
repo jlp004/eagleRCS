@@ -37,12 +37,12 @@ READ_TYPE = "read" # msg_type value for read receipts
 # how many delivered (peer_id, msg_id) pairs to remember for duplicate filtering
 MAX_DELIVERED = 5000
 
-# biggest frame we send, keeps each UDP packet inside one network packet (1500 minus headers, with margin)
-# roughly 1000 plain characters of chat text, less for emoji or non-English text
-MAX_FRAME_BYTES = 1400
+# biggest frame we send, Transport sends frames over 1400 bytes by TCP, so this can be large
+# roughly 60000 plain characters of chat text, less for emoji or non-English text
+MAX_FRAME_BYTES = 65000
 
 
-# raised when a message would not fit in one packet, nothing is sent or tracked
+# raised when a message is bigger than MAX_FRAME_BYTES, nothing is sent or tracked
 class MessageTooLong(ValueError):
     pass
 
@@ -88,7 +88,7 @@ class ReliableChannel:
     def close(self):
         self.running = False
 
-    # True when the message would not fit in one packet, UIs check this before recording the message
+    # True when the message is bigger than MAX_FRAME_BYTES, UIs check this before recording the message
     def is_too_large(self, message: Message) -> bool:
         return len(message.encode()) > MAX_FRAME_BYTES
 
