@@ -276,6 +276,11 @@ def main():
 
             message = Message(sender_id=my_peer_id, body=text)
 
+            # frame must fit in one UDP packet, tell the user instead of failing silently
+            if channel.is_too_large(message):
+                print("Message too long, shorten it (about 1000 characters max)")
+                continue
+
             entry = {
                 "msg_id": message.msg_id,
                 "outgoing": True,

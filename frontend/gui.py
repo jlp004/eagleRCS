@@ -17,14 +17,14 @@ import sys
 import time
 import tkinter as tk
 import uuid
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 # backend modules import each other by bare name (from crc import ...), so put backend/ on path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "backend"))
 
 from main import parse_args
 from message import Message
-from reliable import ReliableChannel
+from reliable import MessageTooLong, ReliableChannel
 from session_logger import SessionLogger
 from transport import Transport
 
@@ -179,7 +179,11 @@ class ChatApp:
             if not name or not members:
                 return # need a name and at least one member
 
-            group_id = self.create_group(name, members) # backend hook
+            try:
+                group_id = self.create_group(name, members) # backend hook
+            except MessageTooLong:
+                messagebox.showwarning("Group name too long", "Use a shorter group name.")
+                return
             key = "group:" + group_id
             self._add_chat(key, name, members, is_group=True)
             self.current = key
@@ -197,6 +201,11 @@ class ChatApp:
         chat = self.chats[self.current]
         group_id = self.current[len("group:"):] if chat["is_group"] else None
         message = Message(sender_id=self.my_id, body=text, group_id=group_id)
+
+        # frame must fit in one UDP packet, warn instead of failing silently
+        if self.channel.is_too_large(message):
+            messagebox.showwarning("Message too long", "Shorten the message (about 1000 characters max).")
+            return
 
         # per-peer status, filled in by on_delivered / on_read / on_gave_up
         entry = {"id": message.msg_id, "from": self.my_id, "body": text,
