@@ -91,6 +91,7 @@ class ChatApp:
     def _build_ui(self, my_port):
         self.root.title(f"P2P Chat — {self.my_id} (port {my_port})")
         self.root.geometry("780x470")
+        self.root.minsize(620, 380) # below this the input row and buttons would be cut off
         self.root.columnconfigure(1, weight=1)
         self.root.rowconfigure(0, weight=1)
         bold = ("Segoe UI", 10, "bold")
@@ -100,12 +101,13 @@ class ChatApp:
         left.grid(row=0, column=0, sticky="ns")
         ttk.Label(left, text="Chats", font=bold).pack(anchor="w")
 
+        # packed before the list, tkinter clips the last packed widget first when space runs out
+        ttk.Button(left, text="New group...", command=self._new_group_dialog).pack(side="bottom", fill="x")
+
         self.chat_list = tk.Listbox(left, width=26, activestyle="none", exportselection=False,
                                     font=("Segoe UI", 10), selectbackground="#0a64ad")
         self.chat_list.pack(fill="both", expand=True, pady=(4, 8))
         self.chat_list.bind("<<ListboxSelect>>", self._on_select_chat)
-
-        ttk.Button(left, text="New group...", command=self._new_group_dialog).pack(fill="x")
 
         # right side: header, messages, input row
         right = ttk.Frame(self.root, padding=(5, 10, 10, 5))
@@ -114,17 +116,19 @@ class ChatApp:
         self.header = ttk.Label(right, font=bold)
         self.header.pack(anchor="w")
 
-        self.text = tk.Text(right, state="disabled", wrap="word", font=("Consolas", 10),
-                            padx=8, pady=8)
-        self.text.pack(fill="both", expand=True, pady=(4, 8))
-        self.text.tag_config("status", foreground="gray")
-
+        # input row packed first (side bottom) so it is never the part that gets cut off
         bottom = ttk.Frame(right)
-        bottom.pack(fill="x")
+        bottom.pack(side="bottom", fill="x")
         self.entry = ttk.Entry(bottom)
         self.entry.pack(side="left", fill="x", expand=True)
         self.entry.bind("<Return>", self.send)
         ttk.Button(bottom, text="Send", command=self.send).pack(side="right", padx=(8, 0))
+
+        # small default height, it grows with the window instead of demanding 24 lines
+        self.text = tk.Text(right, state="disabled", wrap="word", font=("Consolas", 10),
+                            padx=8, pady=8, height=10)
+        self.text.pack(fill="both", expand=True, pady=(4, 8))
+        self.text.tag_config("status", foreground="gray")
 
         # bottom status bar
         self.status_bar = ttk.Label(self.root, padding=(10, 3))
